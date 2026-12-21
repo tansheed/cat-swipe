@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cat swipe</title>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#dcebe6;--card:#fff;--ink:#203a43;--like:#d63d6b;--sun:#ffc94a}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0 auto;max-width:420px;padding:16px;background:var(--bg);color:var(--ink);font:16px Fredoka,system-ui,sans-serif}
+header,nav,.actions{display:flex;gap:8px;justify-content:space-between;align-items:center}
+nav{margin:12px 0}
+nav button,.actions button{flex:1}
+button,input,select,textarea{font:inherit;color:inherit;border:2px solid var(--ink);border-radius:12px;padding:8px 12px;background:var(--card)}
+button{cursor:pointer}
+button[aria-current="true"]{background:var(--sun)}
+.card{background:var(--card);border:2px solid var(--ink);border-radius:24px 24px 8px 8px;overflow:hidden;transition:transform .3s,opacity .3s}
+.card img{display:block;width:100%;aspect-ratio:4/5;object-fit:cover}
+.card div{padding:4px 16px}
+.card.like{transform:translateX(120%) rotate(12deg);opacity:0}
+.card.pass{transform:translateX(-120%) rotate(-12deg);opacity:0}
+.actions{margin-top:12px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.grid .card div{overflow-wrap:anywhere}
+form{display:grid;gap:8px;margin-top:20px}
+dialog{border:3px solid var(--like);border-radius:20px;text-align:center}
+@media(prefers-reduced-motion:reduce){.card{transition:none}}
+</style>
+<header><h1>Cat swipe</h1><select id="user" aria-label="Current user"></select></header>
+<nav>
+  <button data-view="swipe">Swipe</button>
+  <button data-view="matches">Matches</button>
+  <button data-view="mine">My cats</button>
+</nav>
+<main>
+  <section id="swipe">
+    <div id="stage"></div>
+    <div class="actions" id="actions">
+      <button data-dir="pass">❌ Pass</button><button data-dir="like">❤️ Like</button>
+    </div>
+  </section>
+  <section id="matches"><div class="grid" id="matchList"></div></section>
+  <section id="mine">
+    <div class="grid" id="mineList"></div>
+    <form id="add">
+      <input name="name" placeholder="Name" maxlength="50" required>
+      <input name="age" type="number" min="0" max="40" placeholder="Age" required>
+      <textarea name="bio" placeholder="Bio" maxlength="500"></textarea>
+      <input name="photo" type="file" accept="image/*" required>
+      <button>Add cat</button>
+    </form>
+  </section>
+</main>
+<dialog id="modal"><h2>It’s a match!</h2><form method="dialog"><button>Keep swiping</button></form></dialog>
+<script>
+const $ = id => document.getElementById(id);
+let cards = [], i = 0, busy = false, view = 'swipe';
+let userId = 1;
+try { userId = localStorage.getItem('userId') || 1; } catch {}
+
+async function api(path, opts = {}) {
+  const res = await fetch('/api/' + path, {...opts, headers: {'X-User-Id': userId, ...opts.headers}});
+  if (!res.ok) {
+    const detail = (await res.json().catch(() => ({}))).detail;
+    throw new Error(typeof detail === 'string' ? detail : 'Request failed. Check your input and try again.');
+  }
+  return res.json();
+}
+
+function card(cat, title, text) { // textContent keeps user input from running as HTML
+  const el = document.createElement('article'), img = new Image(), box = document.createElement('div');
+  el.className = 'card';
+  img.src = '/' + cat.photo_path; img.alt = cat.name;
+  const h = document.createElement('h3'), p = document.createElement('p');
+  h.textContent = title; p.textContent = text;
+  box.append(h, p); el.append(img, box);
+  return el;
+}
+
+function fill(id, items, empty) {
+  $(id).replaceChildren(...(items.length ? items : [empty]));
+}
+
+function draw() {
+  const c = cards[i];
+  $('actions').hidden = !c;
+  fill('stage', c ? [card(c, `${c.name}, ${c.age}`, c.bio)] : [], 'No more cats for now. Check back later.');
+}
+
+async function show(name) {
+  view = name;
+  document.querySelectorAll('section').forEach(s => s.hidden = s.id !== name);
+  document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-current', b.dataset.view === name));
+  if (name === 'swipe') { cards = await api('cats/feed'); i = 0; draw(); }
+  if (name === 'matches') fill('matchList', (await api('matches')).map(m => card(m, m.name, 'Owner: ' + m.owner)), 'No matches yet. Like some cats.');
+  if (name === 'mine') fill('mineList', (await api('cats/mine')).map(c => card(c, `${c.name}, ${c.age}`, c.bio)), 'Add your first cat below.');
+}
+
+async function swipe(direction) {
+  if (busy || !cards[i]) return;
+  busy = true;
+  try {
+    const result = await api('swipe', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({cat_id: cards[i].id, direction})});
+    $('stage').firstChild.classList.add(direction);
+    await new Promise(r => setTimeout(r, 300));
+    if (result.match) $('modal').showModal();
+    if (++i >= cards.length) await show(view); else draw();
+  } catch (e) { alert(e.message); await show(view); }
+  finally { busy = false; }
+}
+
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.view));
+document.querySelectorAll('[data-dir]').forEach(b => b.onclick = () => swipe(b.dataset.dir));
+$('add').onsubmit = async e => {
+  e.preventDefault();
+  const form = e.target, button = form.querySelector('button');
+  button.disabled = true;
+  try { await api('cats', {method: 'POST', body: new FormData(form)}); form.reset(); await show('mine'); }
+  catch (err) { alert(err.message); }
+  finally { button.disabled = false; }
+};
+$('user').onchange = e => {
+  userId = e.target.value;
+  try { localStorage.setItem('userId', userId); } catch {}
+  show(view);
+};
+fetch('/api/users').then(r => r.json()).then(list => {
+  $('user').append(...list.map(u => new Option(u.name, u.id)));
+  $('user').value = userId;
+  show('swipe');
+});
+</script>
