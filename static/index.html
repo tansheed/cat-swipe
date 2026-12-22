@@ -21,26 +21,34 @@ button[aria-current="true"]{background:var(--sun)}
 .card.pass{transform:translateX(-120%) rotate(-12deg);opacity:0}
 .actions{margin-top:12px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.grid .card div{overflow-wrap:anywhere}
+.grid .card div{overflow-wrap:anywhere;padding-bottom:12px}
 form{display:grid;gap:8px;margin-top:20px}
 dialog{border:3px solid var(--like);border-radius:20px;text-align:center}
 @media(prefers-reduced-motion:reduce){.card{transition:none}}
 </style>
-<header><h1>Cat swipe</h1><select id="user" aria-label="Current user"></select></header>
-<nav>
+<header><h1>Cat swipe</h1><button id="logout" hidden></button></header>
+<nav hidden>
   <button data-view="swipe">Swipe</button>
   <button data-view="matches">Matches</button>
   <button data-view="mine">My cats</button>
 </nav>
 <main>
-  <section id="swipe">
+  <section id="login" hidden>
+    <form id="auth">
+      <input name="name" placeholder="Name" maxlength="30" autocomplete="username" required>
+      <input name="password" type="password" placeholder="Password (8+ characters)" minlength="8" maxlength="128" autocomplete="current-password" required>
+      <button value="login">Log in</button>
+      <button value="register">Create account</button>
+    </form>
+  </section>
+  <section id="swipe" hidden>
     <div id="stage"></div>
     <div class="actions" id="actions">
       <button data-dir="pass">❌ Pass</button><button data-dir="like">❤️ Like</button>
     </div>
   </section>
-  <section id="matches"><div class="grid" id="matchList"></div></section>
-  <section id="mine">
+  <section id="matches" hidden><div class="grid" id="matchList"></div></section>
+  <section id="mine" hidden>
     <div class="grid" id="mineList"></div>
     <form id="add">
       <input name="name" placeholder="Name" maxlength="50" required>
@@ -55,11 +63,9 @@ dialog{border:3px solid var(--like);border-radius:20px;text-align:center}
 <script>
 const $ = id => document.getElementById(id);
 let cards = [], i = 0, busy = false, view = 'swipe';
-let userId = 1;
-try { userId = localStorage.getItem('userId') || 1; } catch {}
-
 async function api(path, opts = {}) {
-  const res = await fetch('/api/' + path, {...opts, headers: {'X-User-Id': userId, ...opts.headers}});
+  const res = await fetch('/api/' + path, {...opts, headers: opts.headers});
+  if (res.status === 401 && path !== 'login') signedOut();
   if (!res.ok) {
     const detail = (await res.json().catch(() => ({}))).detail;
     throw new Error(typeof detail === 'string' ? detail : 'Request failed. Check your input and try again.');
@@ -93,7 +99,7 @@ async function show(name) {
   document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-current', b.dataset.view === name));
   if (name === 'swipe') { cards = await api('cats/feed'); i = 0; draw(); }
   if (name === 'matches') fill('matchList', (await api('matches')).map(m => card(m, m.name, 'Owner: ' + m.owner)), 'No matches yet. Like some cats.');
-  if (name === 'mine') fill('mineList', (await api('cats/mine')).map(c => card(c, `${c.name}, ${c.age}`, c.bio)), 'Add your first cat below.');
+  if (name === 'mine') fill('mineList', (await api('cats/mine')).map(mineCard), 'Add your first cat below.');
 }
 
 async function swipe(direction) {
@@ -120,14 +126,44 @@ $('add').onsubmit = async e => {
   catch (err) { alert(err.message); }
   finally { button.disabled = false; }
 };
-$('user').onchange = e => {
-  userId = e.target.value;
-  try { localStorage.setItem('userId', userId); } catch {}
-  show(view);
+function signedOut() {
+  document.querySelectorAll('section').forEach(s => s.hidden = s.id !== 'login');
+  document.querySelector('nav').hidden = $('logout').hidden = true;
+  $('modal').close();
+  cards = [];
+  ['stage', 'matchList', 'mineList'].forEach(id => $(id).replaceChildren());
+  $('add').reset();
+}
+
+async function signedIn() {
+  const user = await api('me');
+  $('logout').textContent = `Log out ${user.name}`;
+  document.querySelector('nav').hidden = $('logout').hidden = false;
+  await show('swipe');
+}
+
+function mineCard(c) {
+  const el = card(c, `${c.name}, ${c.age}`, c.bio), del = document.createElement('button');
+  del.textContent = 'Delete';
+  del.onclick = async () => {
+    if (!confirm(`Delete ${c.name}? Its matches will be removed too.`)) return;
+    try { await api('cats/' + c.id, {method: 'DELETE'}); await show('mine'); }
+    catch (e) { alert(e.message); }
+  };
+  el.lastChild.append(del);
+  return el;
+}
+
+$('auth').onsubmit = async e => {
+  e.preventDefault();
+  const form = e.target;
+  try {
+    await api(e.submitter.value, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(Object.fromEntries(new FormData(form)))});
+    form.reset();
+    await signedIn();
+  } catch (err) { alert(err.message); }
 };
-fetch('/api/users').then(r => r.json()).then(list => {
-  $('user').append(...list.map(u => new Option(u.name, u.id)));
-  $('user').value = userId;
-  show('swipe');
-});
+$('logout').onclick = async () => { await api('logout', {method: 'POST'}); signedOut(); };
+signedIn().catch(signedOut);
 </script>

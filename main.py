@@ -1,64 +1,141 @@
-import sqlite3, uuid
-from contextlib import contextmanager
+import hashlib, hmac, secrets, uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy import (CheckConstraint, ForeignKey, String, Text, UniqueConstraint, create_engine,
+                        delete, event, func, or_, select)
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 BASE = Path(__file__).parent
 UPLOADS = BASE / "uploads"
 UPLOADS.mkdir(exist_ok=True)
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS user(id INTEGER PRIMARY KEY, name TEXT NOT NULL,
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS cat(id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES user(id),
-  name TEXT NOT NULL, age INTEGER NOT NULL, bio TEXT NOT NULL, photo_path TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS swipe(id INTEGER PRIMARY KEY, swiper_id INTEGER NOT NULL REFERENCES user(id),
-  cat_id INTEGER NOT NULL REFERENCES cat(id), direction TEXT NOT NULL CHECK(direction IN ('like','pass')),
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(swiper_id, cat_id));
-CREATE TABLE IF NOT EXISTS match(id INTEGER PRIMARY KEY, user_a_id INTEGER NOT NULL REFERENCES user(id),
-  user_b_id INTEGER NOT NULL REFERENCES user(id), cat_a_id INTEGER NOT NULL REFERENCES cat(id),
-  cat_b_id INTEGER NOT NULL REFERENCES cat(id), created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(user_a_id, user_b_id), CHECK(user_a_id < user_b_id));
-"""
+def utcnow():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
-@contextmanager
-def db():
-    con = sqlite3.connect(BASE / "cats.db")
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA foreign_keys=ON")
-    try:
-        with con:
-            yield con
-    finally:
-        con.close()
+class Base(DeclarativeBase):
+    pass
 
-with db() as con:
-    con.executescript(SCHEMA)
-    if not con.execute("SELECT 1 FROM user").fetchone():
-        con.executemany("INSERT INTO user(name) VALUES(?)", [("Asha",), ("Ben",), ("Chitra",)])
+class User(Base):
+    __tablename__ = "user"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(30, collation="NOCASE"), unique=True)
+    salt: Mapped[bytes]
+    pw_hash: Mapped[bytes]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.current_timestamp())
+
+class LoginSession(Base):
+    __tablename__ = "session"
+    token: Mapped[str] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id"))
+    expires_at: Mapped[datetime]
+
+class Cat(Base):
+    __tablename__ = "cat"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(ForeignKey("user.id"))
+    name: Mapped[str]
+    age: Mapped[int]
+    bio: Mapped[str] = mapped_column(Text)
+    photo_path: Mapped[str]
+
+    def as_dict(self):
+        return {c.name: getattr(self, c.name) for c in self.__table__.columns}
+
+class Swipe(Base):
+    __tablename__ = "swipe"
+    __table_args__ = (UniqueConstraint("swiper_id", "cat_id"),
+                      CheckConstraint("direction IN ('like','pass')"))
+    id: Mapped[int] = mapped_column(primary_key=True)
+    swiper_id: Mapped[int] = mapped_column(ForeignKey("user.id"))
+    cat_id: Mapped[int] = mapped_column(ForeignKey("cat.id"))
+    direction: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.current_timestamp())
+
+class Match(Base):
+    __tablename__ = "match"
+    __table_args__ = (UniqueConstraint("user_a_id", "user_b_id"),
+                      CheckConstraint("user_a_id < user_b_id"))
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_a_id: Mapped[int] = mapped_column(ForeignKey("user.id"))
+    user_b_id: Mapped[int] = mapped_column(ForeignKey("user.id"))
+    cat_a_id: Mapped[int] = mapped_column(ForeignKey("cat.id"))
+    cat_b_id: Mapped[int] = mapped_column(ForeignKey("cat.id"))
+    created_at: Mapped[datetime] = mapped_column(server_default=func.current_timestamp())
+
+engine = create_engine(f"sqlite:///{BASE / 'catswipe.db'}")
+
+@event.listens_for(engine, "connect")
+def on_connect(conn, _):
+    conn.isolation_level = None  # let SQLAlchemy control BEGIN
+    conn.execute("PRAGMA foreign_keys=ON")
+
+@event.listens_for(engine, "begin")
+def on_begin(conn):
+    conn.exec_driver_sql("BEGIN IMMEDIATE")  # serialises writers, so mutual likes aren't missed
+
+Base.metadata.create_all(engine)
+db = sessionmaker(engine, expire_on_commit=False)
 
 app = FastAPI()
 
-def me(x_user_id: int = Header(1)):
-    with db() as con:
-        row = con.execute("SELECT * FROM user WHERE id=?", (x_user_id,)).fetchone()
-    if not row:
-        raise HTTPException(401, "Unknown user")
-    return dict(row)
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
 
-def rows(sql, *args):
-    with db() as con:
-        return [dict(r) for r in con.execute(sql, args)]
+def hash_pw(password, salt):
+    return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
 
-@app.get("/api/users")
-def users():
-    return rows("SELECT id, name FROM user")
+def me(session: str = Cookie("")):
+    with db() as s:
+        user = s.scalar(select(User).join(LoginSession, LoginSession.user_id == User.id).where(
+            LoginSession.token == digest(session), LoginSession.expires_at > utcnow()))
+        if not user:
+            raise HTTPException(401, "Please log in")
+        return {"id": user.id, "name": user.name}
+
+class Credentials(BaseModel):
+    name: str = Field(min_length=1, max_length=30)
+    password: str = Field(min_length=8, max_length=128)
+
+def start_session(s: Session, response: Response, user_id: int):
+    token = secrets.token_urlsafe(32)
+    s.add(LoginSession(token=digest(token), user_id=user_id, expires_at=utcnow() + timedelta(days=7)))
+    response.set_cookie("session", token, max_age=7 * 86400, httponly=True, samesite="strict")
+    return {"ok": True}
+
+@app.post("/api/register", status_code=201)
+def register(c: Credentials, response: Response):
+    salt = secrets.token_bytes(16)
+    user = User(name=c.name.strip(), salt=salt, pw_hash=hash_pw(c.password, salt))
+    try:
+        with db.begin() as s:
+            s.add(user)
+            s.flush()
+            return start_session(s, response, user.id)
+    except IntegrityError:
+        raise HTTPException(409, "That name is taken")
+
+@app.post("/api/login")
+def login(c: Credentials, response: Response):
+    with db.begin() as s:
+        u = s.scalar(select(User).where(User.name == c.name.strip()))
+        if not u or not hmac.compare_digest(u.pw_hash, hash_pw(c.password, u.salt)):
+            raise HTTPException(401, "Wrong name or password")
+        return start_session(s, response, u.id)
+
+@app.post("/api/logout")
+def logout(response: Response, session: str = Cookie("")):
+    with db.begin() as s:
+        s.execute(delete(LoginSession).where(LoginSession.token == digest(session)))
+    response.delete_cookie("session")
+    return {"ok": True}
 
 @app.get("/api/me")
 def get_me(user=Depends(me)):
@@ -66,19 +143,23 @@ def get_me(user=Depends(me)):
 
 @app.get("/api/cats/feed")
 def feed(user=Depends(me)):
-    return rows("""SELECT * FROM cat WHERE owner_id != ? AND id NOT IN
-        (SELECT cat_id FROM swipe WHERE swiper_id=?) ORDER BY id LIMIT 50""", user["id"], user["id"])
+    swiped = select(Swipe.cat_id).where(Swipe.swiper_id == user["id"])
+    query = select(Cat).where(Cat.owner_id != user["id"], Cat.id.not_in(swiped)).order_by(Cat.id).limit(50)
+    with db() as s:
+        return [c.as_dict() for c in s.scalars(query)]
 
 @app.get("/api/cats/mine")  # must stay above /api/cats/{cat_id}
 def mine(user=Depends(me)):
-    return rows("SELECT * FROM cat WHERE owner_id=?", user["id"])
+    with db() as s:
+        return [c.as_dict() for c in s.scalars(select(Cat).where(Cat.owner_id == user["id"]))]
 
 @app.get("/api/cats/{cat_id}")
-def cat_detail(cat_id: int):
-    found = rows("SELECT * FROM cat WHERE id=?", cat_id)
-    if not found:
-        raise HTTPException(404, "No such cat")
-    return found[0]
+def cat_detail(cat_id: int, user=Depends(me)):
+    with db() as s:
+        cat = s.get(Cat, cat_id)
+        if not cat:
+            raise HTTPException(404, "No such cat")
+        return cat.as_dict()
 
 @app.post("/api/cats", status_code=201)
 def create_cat(name: str = Form(..., min_length=1, max_length=50), age: int = Form(..., ge=0, le=40),
@@ -90,50 +171,63 @@ def create_cat(name: str = Form(..., min_length=1, max_length=50), age: int = Fo
         img.save(UPLOADS / filename, "JPEG", quality=85)  # re-encoding drops GPS metadata
     except (OSError, Image.DecompressionBombError):
         raise HTTPException(400, "That file isn't a readable image")
-    with db() as con:
-        cur = con.execute("INSERT INTO cat(owner_id,name,age,bio,photo_path) VALUES(?,?,?,?,?)",
-                          (user["id"], name, age, bio, f"uploads/{filename}"))
-    return cat_detail(cur.lastrowid)
+    cat = Cat(owner_id=user["id"], name=name, age=age, bio=bio, photo_path=f"uploads/{filename}")
+    with db.begin() as s:
+        s.add(cat)
+    return cat.as_dict()
+
+@app.delete("/api/cats/{cat_id}")
+def delete_cat(cat_id: int, user=Depends(me)):
+    with db.begin() as s:
+        cat = s.get(Cat, cat_id)
+        if not cat or cat.owner_id != user["id"]:
+            raise HTTPException(404, "No such cat of yours")
+        s.execute(delete(Match).where(or_(Match.cat_a_id == cat_id, Match.cat_b_id == cat_id)))
+        s.execute(delete(Swipe).where(Swipe.cat_id == cat_id))
+        s.delete(cat)
+    (BASE / cat.photo_path).unlink(missing_ok=True)
+    return {"ok": True}
 
 class SwipeIn(BaseModel):
     cat_id: int
     direction: Literal["like", "pass"]
 
 @app.post("/api/swipe")
-def swipe(s: SwipeIn, user=Depends(me)):
+def swipe(body: SwipeIn, user=Depends(me)):
     uid = user["id"]
-    with db() as con:
-        con.execute("BEGIN IMMEDIATE")  # so two simultaneous likes can't miss each other
-        cat = con.execute("SELECT owner_id FROM cat WHERE id=?", (s.cat_id,)).fetchone()
-        if not cat or cat["owner_id"] == uid:
+    with db.begin() as s:
+        cat = s.get(Cat, body.cat_id)
+        if not cat or cat.owner_id == uid:
             raise HTTPException(400, "You can't swipe on that cat")
-        other = cat["owner_id"]
-        try:
-            con.execute("INSERT INTO swipe(swiper_id,cat_id,direction) VALUES(?,?,?)",
-                        (uid, s.cat_id, s.direction))
-        except sqlite3.IntegrityError:
+        other = cat.owner_id
+        if s.scalar(select(Swipe.id).where(Swipe.swiper_id == uid, Swipe.cat_id == cat.id)):
             raise HTTPException(409, "Already swiped")
-        if s.direction != "like":
+        s.add(Swipe(swiper_id=uid, cat_id=cat.id, direction=body.direction))
+        if body.direction != "like":
             return {"match": False}
-        back = con.execute("""SELECT cat.id FROM swipe JOIN cat ON cat.id=swipe.cat_id
-            WHERE swiper_id=? AND owner_id=? AND direction='like' LIMIT 1""", (other, uid)).fetchone()
-        if not back:
-            return {"match": False}
+        back = s.scalar(select(Swipe.cat_id).join(Cat, Cat.id == Swipe.cat_id).where(
+            Swipe.swiper_id == other, Cat.owner_id == uid, Swipe.direction == "like").limit(1))
         a, b = sorted([uid, other])
-        cat_a, cat_b = (s.cat_id, back["id"]) if a == uid else (back["id"], s.cat_id)
-        cur = con.execute("INSERT OR IGNORE INTO match(user_a_id,user_b_id,cat_a_id,cat_b_id) VALUES(?,?,?,?)",
-                          (a, b, cat_a, cat_b))
-        if not cur.rowcount:  # these two users already matched
+        if not back or s.scalar(select(Match.id).where(Match.user_a_id == a, Match.user_b_id == b)):
             return {"match": False}
-        return {"match": True, "match_id": cur.lastrowid}
+        cat_a, cat_b = (cat.id, back) if a == uid else (back, cat.id)
+        match = Match(user_a_id=a, user_b_id=b, cat_a_id=cat_a, cat_b_id=cat_b)
+        s.add(match)
+        s.flush()
+        return {"match": True, "match_id": match.id}
 
 @app.get("/api/matches")
 def matches(user=Depends(me)):
-    # cat_a is the cat user_a liked, so it is the *other* person's cat for user_a
-    return rows("""SELECT m.id, u.name AS owner, c.name, c.photo_path FROM match m
-        JOIN cat c ON c.id = CASE WHEN m.user_a_id=? THEN m.cat_a_id ELSE m.cat_b_id END
-        JOIN user u ON u.id = c.owner_id
-        WHERE ? IN (m.user_a_id, m.user_b_id) ORDER BY m.id DESC""", user["id"], user["id"])
+    uid = user["id"]
+    out = []
+    with db() as s:
+        query = select(Match).where(or_(Match.user_a_id == uid, Match.user_b_id == uid))
+        for m in s.scalars(query.order_by(Match.id.desc())):
+            # cat_a is the cat user_a liked, so it belongs to the other person
+            cat = s.get(Cat, m.cat_a_id if m.user_a_id == uid else m.cat_b_id)
+            out.append({"id": m.id, "owner": s.get(User, cat.owner_id).name,
+                        "name": cat.name, "photo_path": cat.photo_path})
+    return out
 
 app.mount("/uploads", StaticFiles(directory=UPLOADS), name="uploads")
 
