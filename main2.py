@@ -70,7 +70,22 @@ class Match(Base):
     cat_b_id: Mapped[int] = mapped_column(ForeignKey("cat.id"))
     created_at: Mapped[datetime] = mapped_column(server_default=func.current_timestamp())
 
-engine = create_engine(f"sqlite:///{BASE / 'catswipe.db'}")
+Development = False 
+
+if Development:
+    engine = create_engine(f"sqlite:///{BASE / 'catswipe.db'}")
+
+else:
+    DATABASE_URL = os.environ["CAT_DATABASE_URL"]
+    AUTH_TOKEN = os.environ["CAT_AUTH_TOKEN"]
+
+    engine = create_engine(
+        f"sqlite+libsql://{DATABASE_URL.removeprefix('libsql://')}?secure=true",
+        connect_args={
+            "auth_token": AUTH_TOKEN
+        }
+    )
+
 
 @event.listens_for(engine, "connect")
 def on_connect(conn, _):
