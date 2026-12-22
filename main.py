@@ -1,21 +1,31 @@
-import hashlib, hmac, secrets, uuid
+import hashlib, hmac, io, os, secrets, uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
+import cloudinary
+import cloudinary.uploader
 from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 from sqlalchemy import (CheckConstraint, ForeignKey, String, Text, UniqueConstraint, create_engine,
                         delete, event, func, or_, select)
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.pool import NullPool
 
 BASE = Path(__file__).parent
-UPLOADS = BASE / "uploads"
-UPLOADS.mkdir(exist_ok=True)
+# Set CAT_DEV=1 on your own machine to use a local SQLite file
+DEVELOPMENT = os.environ.get("CAT_DEV") == "1"
+MAX_UPLOAD = 4 * 1024 * 1024  # Vercel rejects request bodies over 4.5 MB
+
+cloudinary.config(
+    cloud_name=os.environ["CLOUDINARY_CLOUD_NAME"],
+    api_key=os.environ["CLOUDINARY_API_KEY"],
+    api_secret=os.environ["CLOUDINARY_API_SECRET"],
+    secure=True,
+)
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -27,8 +37,8 @@ class User(Base):
     __tablename__ = "user"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(30, collation="NOCASE"), unique=True)
-    salt: Mapped[bytes]
-    pw_hash: Mapped[bytes]
+    salt: Mapped[str]     # hex text: the Turso driver can't bind binary columns
+    pw_hash: Mapped[str]
     created_at: Mapped[datetime] = mapped_column(server_default=func.current_timestamp())
 
 class LoginSession(Base):
@@ -44,10 +54,12 @@ class Cat(Base):
     name: Mapped[str]
     age: Mapped[int]
     bio: Mapped[str] = mapped_column(Text)
-    photo_path: Mapped[str]
+    photo_path: Mapped[str]       # full Cloudinary https URL
+    photo_public_id: Mapped[str]  # needed to delete the image from Cloudinary
 
     def as_dict(self):
-        return {c.name: getattr(self, c.name) for c in self.__table__.columns}
+        return {c.name: getattr(self, c.name) for c in self.__table__.columns
+                if c.name != "photo_public_id"}
 
 class Swipe(Base):
     __tablename__ = "swipe"
@@ -70,34 +82,29 @@ class Match(Base):
     cat_b_id: Mapped[int] = mapped_column(ForeignKey("cat.id"))
     created_at: Mapped[datetime] = mapped_column(server_default=func.current_timestamp())
 
-Development = False 
-
-if Development:
+if DEVELOPMENT:
     engine = create_engine(f"sqlite:///{BASE / 'catswipe.db'}")
-
 else:
-    DATABASE_URL = os.environ["CAT_DATABASE_URL"]
-    AUTH_TOKEN = os.environ["CAT_AUTH_TOKEN"]
-
+    host = os.environ["CAT_DATABASE_URL"].removeprefix("libsql://")
     engine = create_engine(
-        f"sqlite+libsql://{DATABASE_URL.removeprefix('libsql://')}?secure=true",
-        connect_args={
-            "auth_token": AUTH_TOKEN
-        }
+        f"sqlite+libsql://{host}?secure=true",
+        connect_args={"auth_token": os.environ["CAT_AUTH_TOKEN"]},
+        poolclass=NullPool,  # serverless: don't reuse connections that may have expired
     )
-
 
 @event.listens_for(engine, "connect")
 def on_connect(conn, _):
-    conn.isolation_level = None  # let SQLAlchemy control BEGIN
     conn.execute("PRAGMA foreign_keys=ON")
-
-@event.listens_for(engine, "begin")
-def on_begin(conn):
-    conn.exec_driver_sql("BEGIN IMMEDIATE")  # serialises writers, so mutual likes aren't missed
 
 Base.metadata.create_all(engine)
 db = sessionmaker(engine, expire_on_commit=False)
+
+@contextmanager
+def locked():
+    """Transaction that takes the write lock first, so check-then-insert can't race."""
+    with db.begin() as s:
+        s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        yield s
 
 app = FastAPI()
 
@@ -105,7 +112,7 @@ def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 def hash_pw(password, salt):
-    return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1).hex()
 
 def me(session: str = Cookie("")):
     with db() as s:
@@ -122,20 +129,24 @@ class Credentials(BaseModel):
 def start_session(s: Session, response: Response, user_id: int):
     token = secrets.token_urlsafe(32)
     s.add(LoginSession(token=digest(token), user_id=user_id, expires_at=utcnow() + timedelta(days=7)))
-    response.set_cookie("session", token, max_age=7 * 86400, httponly=True, samesite="strict")
+    response.set_cookie("session", token, max_age=7 * 86400, httponly=True, samesite="strict",
+                        secure=not DEVELOPMENT)
     return {"ok": True}
 
 @app.post("/api/register", status_code=201)
 def register(c: Credentials, response: Response):
-    salt = secrets.token_bytes(16)
-    user = User(name=c.name.strip(), salt=salt, pw_hash=hash_pw(c.password, salt))
-    try:
-        with db.begin() as s:
-            s.add(user)
-            s.flush()
-            return start_session(s, response, user.id)
-    except IntegrityError:
-        raise HTTPException(409, "That name is taken")
+    name = c.name.strip()
+    if not name:
+        raise HTTPException(400, "Name can't be blank")
+    salt = secrets.token_hex(16)
+    pw_hash = hash_pw(c.password, salt)
+    with locked() as s:
+        if s.scalar(select(User.id).where(User.name == name)):
+            raise HTTPException(409, "That name is taken")
+        user = User(name=name, salt=salt, pw_hash=pw_hash)
+        s.add(user)
+        s.flush()
+        return start_session(s, response, user.id)
 
 @app.post("/api/login")
 def login(c: Credentials, response: Response):
@@ -176,19 +187,37 @@ def cat_detail(cat_id: int, user=Depends(me)):
             raise HTTPException(404, "No such cat")
         return cat.as_dict()
 
+def upload_photo(photo: UploadFile):
+    data = photo.file.read(MAX_UPLOAD + 1)
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "Photo must be under 4 MB")
+    out = io.BytesIO()
+    try:
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+        img.thumbnail((900, 900))
+        img.save(out, "JPEG", quality=85)  # re-encoding drops GPS metadata
+    except (OSError, Image.DecompressionBombError):
+        raise HTTPException(400, "That file isn't a readable image")
+    try:
+        result = cloudinary.uploader.upload(out.getvalue(), public_id=f"cats/{uuid.uuid4().hex}")
+    except Exception:
+        raise HTTPException(502, "Photo upload failed, try again")
+    # f_auto,q_auto: Cloudinary picks the best format and quality for each browser
+    url = result["secure_url"].replace("/upload/", "/upload/f_auto,q_auto/", 1)
+    return url, result["public_id"]
+
 @app.post("/api/cats", status_code=201)
 def create_cat(name: str = Form(..., min_length=1, max_length=50), age: int = Form(..., ge=0, le=40),
                bio: str = Form("", max_length=500), photo: UploadFile = File(...), user=Depends(me)):
-    filename = f"{uuid.uuid4().hex}.jpg"
+    url, public_id = upload_photo(photo)
+    cat = Cat(owner_id=user["id"], name=name, age=age, bio=bio,
+              photo_path=url, photo_public_id=public_id)
     try:
-        img = ImageOps.exif_transpose(Image.open(photo.file)).convert("RGB")
-        img.thumbnail((900, 900))
-        img.save(UPLOADS / filename, "JPEG", quality=85)  # re-encoding drops GPS metadata
-    except (OSError, Image.DecompressionBombError):
-        raise HTTPException(400, "That file isn't a readable image")
-    cat = Cat(owner_id=user["id"], name=name, age=age, bio=bio, photo_path=f"uploads/{filename}")
-    with db.begin() as s:
-        s.add(cat)
+        with db.begin() as s:
+            s.add(cat)
+    except Exception:
+        cloudinary.uploader.destroy(public_id)  # don't leave an orphaned image
+        raise
     return cat.as_dict()
 
 @app.delete("/api/cats/{cat_id}")
@@ -200,7 +229,10 @@ def delete_cat(cat_id: int, user=Depends(me)):
         s.execute(delete(Match).where(or_(Match.cat_a_id == cat_id, Match.cat_b_id == cat_id)))
         s.execute(delete(Swipe).where(Swipe.cat_id == cat_id))
         s.delete(cat)
-    (BASE / cat.photo_path).unlink(missing_ok=True)
+    try:
+        cloudinary.uploader.destroy(cat.photo_public_id, invalidate=True)
+    except Exception as e:
+        print(f"Cloudinary delete failed for {cat.photo_public_id}: {e}")
     return {"ok": True}
 
 class SwipeIn(BaseModel):
@@ -210,7 +242,7 @@ class SwipeIn(BaseModel):
 @app.post("/api/swipe")
 def swipe(body: SwipeIn, user=Depends(me)):
     uid = user["id"]
-    with db.begin() as s:
+    with locked() as s:  # so simultaneous mutual likes aren't missed
         cat = s.get(Cat, body.cat_id)
         if not cat or cat.owner_id == uid:
             raise HTTPException(400, "You can't swipe on that cat")
@@ -234,17 +266,14 @@ def swipe(body: SwipeIn, user=Depends(me)):
 @app.get("/api/matches")
 def matches(user=Depends(me)):
     uid = user["id"]
-    out = []
-    with db() as s:
-        query = select(Match).where(or_(Match.user_a_id == uid, Match.user_b_id == uid))
-        for m in s.scalars(query.order_by(Match.id.desc())):
-            # cat_a is the cat user_a liked, so it belongs to the other person
-            cat = s.get(Cat, m.cat_a_id if m.user_a_id == uid else m.cat_b_id)
-            out.append({"id": m.id, "owner": s.get(User, cat.owner_id).name,
-                        "name": cat.name, "photo_path": cat.photo_path})
-    return out
-
-app.mount("/uploads", StaticFiles(directory=UPLOADS), name="uploads")
+    # cat_a is the cat user_a liked, so it belongs to the other person
+    query = (select(Match.id, User.name, Cat.name, Cat.photo_path)
+             .join(Cat, or_((Match.user_a_id == uid) & (Cat.id == Match.cat_a_id),
+                            (Match.user_b_id == uid) & (Cat.id == Match.cat_b_id)))
+             .join(User, User.id == Cat.owner_id)
+             .order_by(Match.id.desc()))
+    with db() as s:  # one query instead of several round trips per match
+        return [{"id": i, "owner": o, "name": n, "photo_path": p} for i, o, n, p in s.execute(query)]
 
 @app.get("/")
 def index():
