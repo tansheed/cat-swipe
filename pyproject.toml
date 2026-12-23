@@ -1,7 +1,6 @@
-[tool.vercel]
-entrypoint = "main:app"
-
 [project]
+name = "cat-swipe"
+version = "1.0.0"
 dependencies = [
     "fastapi",
     "uvicorn",
@@ -11,3 +10,6 @@ dependencies = [
     "sqlalchemy-libsql",
     "cloudinary"
 ]
+
+[tool.vercel]
+entrypoint = "main:app"
