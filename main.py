@@ -16,7 +16,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sess
 from sqlalchemy.pool import NullPool
 
 BASE = Path(__file__).parent
-# Set CAT_DEV=1 on your own machine to use a local SQLite file
+# Set CAT_DEV=0 on your own machine to use a local SQLite file
 DEVELOPMENT = os.environ.get("CAT_DEV") == "1"
 MAX_UPLOAD = 4 * 1024 * 1024  # Vercel rejects request bodies over 4.5 MB
 
@@ -198,10 +198,15 @@ def upload_photo(photo: UploadFile):
         img.save(out, "JPEG", quality=85)  # re-encoding drops GPS metadata
     except (OSError, Image.DecompressionBombError):
         raise HTTPException(400, "That file isn't a readable image")
-    try:
-        result = cloudinary.uploader.upload(out.getvalue(), public_id=f"cats/{uuid.uuid4().hex}")
-    except Exception:
-        raise HTTPException(502, "Photo upload failed, try again")
+   try:
+    result = cloudinary.uploader.upload(
+        out.getvalue(),
+        public_id=f"cats/{uuid.uuid4().hex}",
+        resource_type="image"
+    )
+    except Exception as e:
+        print("CLOUDINARY ERROR:", repr(e), flush=True)
+        raise HTTPException(502, "Photo upload failed")
     # f_auto,q_auto: Cloudinary picks the best format and quality for each browser
     url = result["secure_url"].replace("/upload/", "/upload/f_auto,q_auto/", 1)
     return url, result["public_id"]
