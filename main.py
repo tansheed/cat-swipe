@@ -15,6 +15,9 @@ from sqlalchemy import (CheckConstraint, ForeignKey, String, Text, UniqueConstra
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import NullPool
 
+app = FastAPI()
+
+
 BASE = Path(__file__).parent
 # Set CAT_DEV=0 on your own machine to use a local SQLite file
 DEVELOPMENT = os.environ.get("CAT_DEV") == "1"
@@ -106,7 +109,7 @@ def locked():
         s.connection().exec_driver_sql("BEGIN IMMEDIATE")
         yield s
 
-app = FastAPI()
+
 
 def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
