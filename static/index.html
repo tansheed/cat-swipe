@@ -76,7 +76,7 @@ async function api(path, opts = {}) {
 function card(cat, title, text) { // textContent keeps user input from running as HTML
   const el = document.createElement('article'), img = new Image(), box = document.createElement('div');
   el.className = 'card';
-  img.src = '/' + cat.photo_path; img.alt = cat.name;
+  img.src = cat.photo_path; img.alt = cat.name;
   const h = document.createElement('h3'), p = document.createElement('p');
   h.textContent = title; p.textContent = text;
   box.append(h, p); el.append(img, box);

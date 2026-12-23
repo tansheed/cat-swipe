@@ -1,7 +1,8 @@
 fastapi
+uvicorn[standard]
 python-multipart
 pillow
 cloudinary
+python-dotenv
 sqlalchemy>=2.0,<2.1
 sqlalchemy-libsql==0.2.0
-libsql-experimental==0.0.55

@@ -19,7 +19,7 @@ app = FastAPI()
 
 
 BASE = Path(__file__).parent
-# Set CAT_DEV=0 on your own machine to use a local SQLite file
+# Set CAT_DEV=1 on your own machine to use a local SQLite file
 DEVELOPMENT = os.environ.get("CAT_DEV") == "1"
 MAX_UPLOAD = 4 * 1024 * 1024  # Vercel rejects request bodies over 4.5 MB
 
@@ -201,8 +201,8 @@ def upload_photo(photo: UploadFile):
         img.save(out, "JPEG", quality=85)  # re-encoding drops GPS metadata
     except (OSError, Image.DecompressionBombError):
         raise HTTPException(400, "That file isn't a readable image")
-   try:
-    result = cloudinary.uploader.upload(
+    try:
+     result = cloudinary.uploader.upload(
         out.getvalue(),
         public_id=f"cats/{uuid.uuid4().hex}",
         resource_type="image"
