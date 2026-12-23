@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
-
+app = FastAPI()
 import cloudinary
 import cloudinary.uploader
 from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
@@ -15,7 +15,7 @@ from sqlalchemy import (CheckConstraint, ForeignKey, String, Text, UniqueConstra
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import NullPool
 
-app = FastAPI()
+
 
 
 BASE = Path(__file__).parent
