@@ -1,2 +1,13 @@
 [tool.vercel]
 entrypoint = "main:app"
+
+[project]
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "pillow",
+    "python-multipart",
+    "sqlalchemy",
+    "sqlalchemy-libsql",
+    "cloudinary"
+]
