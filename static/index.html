@@ -24,8 +24,12 @@ button[aria-current="true"]{background:var(--sun)}
 .grid .card div{overflow-wrap:anywhere;padding-bottom:12px}
 form{display:grid;gap:8px;margin-top:20px}
 dialog{border:3px solid var(--like);border-radius:20px;text-align:center}
-@media(prefers-reduced-motion:reduce){.card{transition:none}}
+.spinner{position:fixed;inset:0;z-index:10;display:grid;place-items:center;background:#dcebe6aa;cursor:wait}
+.spinner::after{content:"";width:48px;height:48px;border:5px solid var(--card);border-top-color:var(--like);border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(1turn)}}
+@media(prefers-reduced-motion:reduce){.card{transition:none}.spinner::after{animation-duration:2.4s}}
 </style>
+<div id="spinner" class="spinner" role="status" aria-label="Loading" hidden></div>
 <header><h1>Cat swipe</h1><button id="logout" hidden></button></header>
 <nav hidden>
   <button data-view="swipe">Swipe</button>
@@ -62,8 +66,18 @@ dialog{border:3px solid var(--like);border-radius:20px;text-align:center}
 <dialog id="modal"><h2>It’s a match!</h2><form method="dialog"><button>Keep swiping</button></form></dialog>
 <script>
 const $ = id => document.getElementById(id);
-let cards = [], i = 0, busy = false, view = 'swipe';
+let cards = [], i = 0, busy = false, view = 'swipe', pending = 0;
 async function api(path, opts = {}) {
+  pending++;
+  $('spinner').hidden = false;
+  try {
+    return await request(path, opts);
+  } finally {
+    if (--pending === 0) $('spinner').hidden = true;
+  }
+}
+
+async function request(path, opts) {
   const res = await fetch('/api/' + path, {...opts, headers: opts.headers});
   if (res.status === 401 && path !== 'login') signedOut();
   if (!res.ok) {
