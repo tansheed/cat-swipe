@@ -109,14 +109,19 @@ let loadingMore = false;
 let feedExhausted = false;
 let pending = 0;
 
-async function api(path, opts = {}) {
-  pending++;
-  $('spinner').hidden = false;
-  try {
-    return await request(path, opts);
-  } finally {
-    if (--pending === 0) $('spinner').hidden = true;
-  }
+async function api(path, opts = {}, showSpinner = true) {
+    if (showSpinner) {
+        pending++;
+        $('spinner').hidden = false;
+    }
+
+    try {
+        return await request(path, opts);
+    } finally {
+        if (showSpinner && --pending === 0) {
+            $('spinner').hidden = true;
+        }
+    }
 }
 
 
@@ -247,26 +252,52 @@ async function show(name) {
   if (name === 'mine') fill('mineList', (await api('cats/mine')).map(mineCard), 'Add your first cat below.');
 }
 
+
 async function swipe(direction) {
-  if (busy || !cards[i]) return;
-  busy = true;
-  try {
-    const result = await api('swipe', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({cat_id: cards[i].id, direction})});
+    if (busy || !cards[i]) return;
+
+    busy = true;
+
+    const cat = cards[i];
+
+    // 1. Start saving the swipe in the background
+    const savePromise = api('swipe', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+            cat_id: cat.id,
+            direction
+        })
+    }, false);
+
+    // 2. Animate immediately
     $('stage').firstChild.classList.add(direction);
+
+    // 3. Wait only for the animation, NOT the API
     await new Promise(r => setTimeout(r, 300));
-if (result.match) $('modal').showModal();
 
-i++;
+    // 4. Show next cat
+    i++;
+    draw();
 
-draw();
+    // 5. Background prefetch
+    if (cards.length - i <= PREFETCH_THRESHOLD && !feedExhausted) {
+        loadMoreCats().catch(e => console.error(e));
+    }
 
-// Background prefetch when only 3 cats remain
-if (cards.length - i <= PREFETCH_THRESHOLD &&!feedExhausted) {
-    loadMoreCats().catch(e => alert(e.message));
-}
-  } catch (e) { alert(e.message); draw(); }
-  finally { busy = false; }
+    busy = false;
+
+    // 6. Handle server response independently
+    savePromise
+        .then(result => {
+            if (result.match) {
+                $('modal').showModal();
+            }
+        })
+        .catch(e => {
+            console.error('Swipe save failed:', e);
+            // TODO: retry failed swipe
+        });
 }
 
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.view));
