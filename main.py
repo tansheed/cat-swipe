@@ -6,17 +6,18 @@ from typing import Literal
 
 import cloudinary
 import cloudinary.uploader
-from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile, Query
+from fastapi.responses import FileResponse, RedirectResponse
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 from sqlalchemy import (CheckConstraint, ForeignKey, String, Text, UniqueConstraint, create_engine,
-                        delete, event, func, or_, select)
+                        delete, event, func, or_, select, inspect)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import NullPool
+
+from urllib.parse import urlparse
+
 app = FastAPI()
-
-
 
 BASE = Path(__file__).parent
 # Set CAT_DEV=1 on your own machine to use a local SQLite file
@@ -60,7 +61,7 @@ class Cat(Base):
     photo_path: Mapped[str]       # full Cloudinary https URL
     photo_public_id: Mapped[str]  # needed to delete the image from Cloudinary
 
-    def as_dict(self):
+    def as_dict(self):                                  # Look at this once
         return {c.name: getattr(self, c.name) for c in self.__table__.columns
                 if c.name != "photo_public_id"}
 
@@ -124,6 +125,20 @@ def me(session: str = Cookie("")):
         if not user:
             raise HTTPException(401, "Please log in")
         return {"id": user.id, "name": user.name}
+# def require_admin(user=Depends(me)):
+#     admin_ids = {
+#         int(uid.strip())
+#         for uid in os.environ.get("ADMIN_USER_IDS", "").split(",")
+#         if uid.strip().isdigit()
+#     }
+
+#     if not admin_ids:
+#         raise HTTPException(503, "Admin access is not configured")
+
+#     if user["id"] not in admin_ids:
+#         raise HTTPException(403, "Admin access required")
+
+#     return user
 
 class Credentials(BaseModel):
     name: str = Field(min_length=1, max_length=30)
@@ -170,12 +185,13 @@ def logout(response: Response, session: str = Cookie("")):
 def get_me(user=Depends(me)):
     return user
 
-@app.get("/api/cats/feed")
-def feed(user=Depends(me)):
+@app.get("/api/cats/feed")   # added loading by chunks, Loads about 10 cards prior, skips multiple fetch after every swipe.
+def feed(limit : int = Query(10,ge = 0, le = 30), after_id : int = Query(0,ge = 0),user=Depends(me)):
+    
     swiped = select(Swipe.cat_id).where(Swipe.swiper_id == user["id"])
-    query = select(Cat).where(Cat.owner_id != user["id"], Cat.id.not_in(swiped)).order_by(Cat.id).limit(50)
+    query = select(Cat).where(Cat.owner_id != user["id"], Cat.id.not_in(swiped), Cat.id > after_id).order_by(Cat.id).limit(limit)
     with db() as s:
-        return [c.as_dict() for c in s.scalars(query)]
+        return [c.as_dict() for c in s.scalars(query)]  
 
 @app.get("/api/cats/mine")  # must stay above /api/cats/{cat_id}
 def mine(user=Depends(me)):
@@ -215,7 +231,7 @@ def upload_photo(photo: UploadFile):
     return url, result["public_id"]
 
 @app.post("/api/cats", status_code=201)
-def create_cat(name: str = Form(..., min_length=1, max_length=50), age: int = Form(..., ge=0, le=40),
+def create_cat(name: str = Form(..., min_length=1, max_length=50), age: int = Form(..., ge=0, le=100),
                bio: str = Form("", max_length=500), photo: UploadFile = File(...), user=Depends(me)):
     url, public_id = upload_photo(photo)
     cat = Cat(owner_id=user["id"], name=name, age=age, bio=bio,
@@ -286,3 +302,74 @@ def matches(user=Depends(me)):
 @app.get("/")
 def index():
     return FileResponse(BASE / "static" / "index.html")
+
+
+
+
+@app.patch("/api/cats/{cat_id}")
+def edit_cat(
+    cat_id: int,
+    name: str | None = Form(None, max_length=50),
+    age: int | None = Form(None),
+    bio: str | None = Form(None, max_length=500),
+    photo: UploadFile | None = File(None),
+    user=Depends(me)
+):
+    if name is not None:
+        name = name.strip()
+        if not name:
+            raise HTTPException(400, "Name can't be blank")
+
+    if age is not None and not 0 <= age <= 40:
+        raise HTTPException(400, "Age must be between 0 and 40")
+
+    new_photo = None
+
+    if photo is not None and photo.filename:
+        new_photo = upload_photo(photo)
+
+    try:
+        with db.begin() as s:
+            cat = s.get(Cat, cat_id)
+
+            if not cat or cat.owner_id != user["id"]:
+                raise HTTPException(404, "No such cat of yours")
+
+            if name is not None:
+                cat.name = name
+
+            if age is not None:
+                cat.age = age
+
+            if bio is not None:
+                cat.bio = bio
+
+            if new_photo:
+                old_public_id = cat.photo_public_id
+                cat.photo_path, cat.photo_public_id = new_photo
+
+    except Exception:
+        if new_photo:
+            cloudinary.uploader.destroy(new_photo[1])
+        raise
+
+    if new_photo:
+        try:
+            cloudinary.uploader.destroy(old_public_id, invalidate=True)
+        except Exception as e:
+            print("Old photo deletion failed:", repr(e))
+
+    return cat.as_dict()
+
+
+
+
+# @app.get("/admin")
+# def adminhome():
+#     return FileResponse("static/admindash")
+
+# @app.get("/admin/tableinstpect")
+# def howdoes(tablename : str):
+#     if (tablename not in )
+#         return {"message":"No Table Found"}
+

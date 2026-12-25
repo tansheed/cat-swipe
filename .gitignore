@@ -3,3 +3,11 @@
 *.db
 /uploads
 *.env
+/src 
+# will remove this once all the non main code is shifter to this file securely
+*.png
+*.jpg
+*.svg
+*.gif
+*.webp
+test.txt
