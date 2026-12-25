@@ -227,7 +227,7 @@ def upload_photo(photo: UploadFile):
         print("CLOUDINARY ERROR:", repr(e), flush=True)
         raise HTTPException(502, "Photo upload failed")
     # f_auto,q_auto: Cloudinary picks the best format and quality for each browser
-    url = result["secure_url"].replace("/upload/", "/upload/f_auto,q_auto/", 1)
+    url = result["secure_url"].replace("/upload/","/upload/w_320,h_400,c_fill,g_auto/f_auto/q_auto/",1)
     return url, result["public_id"]
 
 @app.post("/api/cats", status_code=201)
